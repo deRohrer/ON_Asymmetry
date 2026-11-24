@@ -1,0 +1,18 @@
+# Keep research data and generated imaging results out of the code repository.
+/data/
+license.txt
+*.nii
+*.nii.gz
+*.mif
+*.mgz
+*.tck
+wm.txt
+gm.txt
+csf.txt
+nomask_check_factors.txt
+optic_tensor.csv
+
+# Local upstream reference scripts contain site-specific SLURM paths.
+/coregister_dmri_slurmjb.sh
+/dmri2tractography_slurmjb.sh
+/aeye_slurmjb.sh
