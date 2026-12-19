@@ -14,6 +14,13 @@ SUBJECT_OUT="$DMRI_DIR/Optic_Nerve"
 AEYE_OUTPUT_DIR="$ON_AEYE_OUTPUT_DIR"
 MAX_STREAMLINES="$ON_MAX_STREAMLINES"
 MAX_SEEDS="$ON_MAX_SEEDS"
+STREAMLINE_THRESHOLD="$(awk -v target="$MAX_STREAMLINES" '
+    BEGIN {
+        threshold = int(target / 100)
+        if (target % 100) threshold++
+        printf "%.0f", threshold
+    }
+')"
 FOD_IMAGE="$DMRI_DIR/nomask_wmfod.mif"
 T1_IMAGE="$DMRI_DIR/T1.nii"
 
@@ -87,13 +94,13 @@ tckgen "$FOD_IMAGE" \
     -exclude "$AEYE_OUTPUT_DIR/right_${SUBJECT_ID}_excl.mif"
 require_nonempty_tractogram "right_optic_tracks_${MAX_STREAMLINES}_reverse.tck"
 
-# Convert each tractogram to a voxel map, thresholding voxels visited by at
-# least five streamlines, then average the two directions.
+# Map each direction, average the maps, then remove voxels below the rounded-up
+# integer threshold of 1% of the requested streamline target.
 tckmap right_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" right_optic_tracks_${MAX_STREAMLINES}.mif
 tckmap right_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" right_optic_tracks_${MAX_STREAMLINES}_reverse.mif
 
 mrmath right_optic_tracks_${MAX_STREAMLINES}.mif right_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean - | \
-    mrcalc - 5 -lt 0 - -if mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif
+    mrcalc - "$STREAMLINE_THRESHOLD" -lt 0 - -if mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif
 require_nonempty_mask "mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif"
 
 # Repeat the same bidirectional tracking procedure for the left optic nerve.
@@ -123,13 +130,12 @@ tckgen "$FOD_IMAGE" \
 require_nonempty_tractogram "left_optic_tracks_${MAX_STREAMLINES}_reverse.tck"
 
 
-# Convert each tractogram to a voxel map, thresholding voxels visited by at
-# least five streamlines, then average the two directions.
+# Apply the same mean-first threshold to the left optic-nerve maps.
 tckmap left_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" left_optic_tracks_${MAX_STREAMLINES}.mif
 tckmap left_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" left_optic_tracks_${MAX_STREAMLINES}_reverse.mif
 
 mrmath left_optic_tracks_${MAX_STREAMLINES}.mif left_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean - | \
-    mrcalc - 5 -lt 0 - -if mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif
+    mrcalc - "$STREAMLINE_THRESHOLD" -lt 0 - -if mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif
 require_nonempty_mask "mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif"
 
 

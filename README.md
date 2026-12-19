@@ -188,8 +188,9 @@ Run `bash optic_nerve_pipeline.sh --help` for usage. Main options:
 `--max-streamlines` and `--max-seeds` apply independently. The seed cap is not
 a time limit. If reached before the accepted-streamline target, a direction
 may produce fewer streamlines than requested. Tracking stops with an error if
-a direction has no accepted streamlines or thresholding leaves a side's mask
-empty; in cohort mode, that subject is skipped and reported.
+a direction has no accepted streamlines or the mean forward/reverse density
+map has no voxels at or above the integer ceiling of 1% of the requested
+streamline target. In cohort mode, that subject is skipped and reported.
 
 ## Outputs and reruns
 
