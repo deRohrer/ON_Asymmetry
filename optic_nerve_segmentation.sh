@@ -3,6 +3,229 @@ set -Eeuo pipefail
 
 # Resolve subject-specific paths passed by the public pipeline entry point.
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ "${1:-}" == "--segment-side" ]]; then
+
+    [[ $# == 2 && "$1" == "--segment-side" && "$2" =~ ^(left|right)$ ]] \
+        || { printf 'Usage: %s --segment-side left|right\n' "$0" >&2; exit 2; }
+
+    : "${T1_IMAGE:?Missing shared segmentation environment}"
+    : "${WORK_T1:?Missing shared segmentation environment}"
+    : "${MM_TO_VOX:?Missing shared segmentation environment}"
+    : "${ROI_RADIUS_VOX:?Missing shared segmentation environment}"
+    : "${WINDOW_VOX:?Missing shared segmentation environment}"
+    : "${ERODE_VOX:?Missing shared segmentation environment}"
+    : "${cx:?Missing shared segmentation environment}"
+    : "${cy:?Missing shared segmentation environment}"
+    : "${cz:?Missing shared segmentation environment}"
+    : "${cx_vox:?Missing shared segmentation environment}"
+    : "${cy_vox:?Missing shared segmentation environment}"
+    : "${cz_vox:?Missing shared segmentation environment}"
+    : "${LRx:?Missing shared segmentation environment}"
+    : "${LRz:?Missing shared segmentation environment}"
+
+    side="$2"
+    shell="${side}_shell.mif"
+    log() { echo "[$(date '+%F %T')] $*"; }
+    fail() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+
+    # Determine the eye centroid and estimate its radius from shell voxels.
+    read ex ey ez <<< "$(mrcentroid "$shell")"
+    read ex_vox ey_vox ez_vox <<< "$(mrcentroid "$shell" -voxelspace)"
+    maskdump "$shell" | awk -v ex="$ex_vox" -v ey="$ey_vox" -v ez="$ez_vox" '
+    {
+        dx=$1-ex; dy=$2-ey; dz=$3-ez
+        print sqrt(dx*dx + dy*dy + dz*dz)
+    }' | sort -n > "${side}_radii.txt"
+    R=$(awk '{ val[NR] = $1 } END { print val[int((NR+1)/2)] }' "${side}_radii.txt")
+
+    # Estimate the posterior shell boundary relative to the chiasm.
+    dCE=$(awk -v cx="$cx_vox" -v cy="$cy_vox" -v cz="$cz_vox" \
+               -v ex="$ex_vox" -v ey="$ey_vox" -v ez="$ez_vox" \
+               'BEGIN { print sqrt((cx-ex)^2+(cy-ey)^2+(cz-ez)^2) }')
+    threshold=$(awk -v d="$dCE" -v r="$R" -v scale="$MM_TO_VOX" 'BEGIN { print (d - 0.5*r) / scale }')
+    log "${side}: R=${R}, dCE=${dCE}, threshold=${threshold}"
+    mrtransform "$T1_IMAGE" -template "$WORK_T1" - | \
+        mrcalc "$shell" dist_chiasm.mif "$threshold" -le -and 1 -eq - 0 -if \
+            "${side}_posterior_shell.mif"
+
+    # Rotate the posterior shell into a local eye-centred frame and locate the
+    # minimum-intensity point used as the optic-nerve seed.
+    log "${side}: starting rotation and flattening"
+    MAT_FWD="${side}_fwd.txt"
+    REF_GRID="ref_grid_${side}_shell_space.mif"
+    mrinfo "${side}_posterior_shell.mif" -transform | \
+    awk -v cx="$cx" -v cy="$cy" -v cz="$cz" \
+        -v ex="$ex" -v ey="$ey" -v ez="$ez" \
+        -v lrx="$LRx" -v lrz="$LRz" '
+        function magnitude(value) {
+            return value < 0 ? -value : value
+        }
+
+        function fallback_x(projection) {
+            if (magnitude(yx) <= magnitude(yy) && magnitude(yx) <= magnitude(yz)) {
+                xx = 1; xy = 0; xz = 0
+            } else if (magnitude(yy) <= magnitude(yz)) {
+                xx = 0; xy = 1; xz = 0
+            } else {
+                xx = 0; xy = 0; xz = 1
+            }
+            projection = xx*yx + xy*yy + xz*yz
+            xx -= projection*yx
+            xy -= projection*yy
+            xz -= projection*yz
+        }
+
+        BEGIN {
+            dx = ex - cx; dy = ey - cy; dz = ez - cz
+            len = sqrt(dx*dx + dy*dy + dz*dz)
+            if (len == 0) { print "Error: Zero length vector" > "/dev/stderr"; exit 1 }
+            yx = dx/len; yy = dy/len; yz = dz/len
+
+            xz = lrz
+            if (magnitude(yy) > 1e-12) {
+                xy = -(lrx*yx + lrz*yz) / yy
+                xx = lrx
+            } else if (magnitude(yx) > 1e-12) {
+                xy = 1
+                xx = -(xy*yy + lrz*yz) / yx
+            } else {
+                fallback_x()
+            }
+            xlen = sqrt(xx*xx + xy*xy + xz*xz)
+            if (xlen <= 1e-12) {
+                fallback_x()
+                xlen = sqrt(xx*xx + xy*xy + xz*xz)
+            }
+            xx/=xlen; xy/=xlen; xz/=xlen
+            if (xx < 0) { xx = -xx; xy = -xy; xz = -xz }
+
+            zx = xy*yz - xz*yy
+            zy = xz*yx - xx*yz
+            zz = xx*yy - xy*yx
+        }
+
+        {
+            if (NR==1) printf "%.6f %.6f %.6f %.6f\n", xx, xy, xz, -$4
+            if (NR==2) printf "%.6f %.6f %.6f %.6f\n", yx, yy, yz, -$4
+            if (NR==3) printf "%.6f %.6f %.6f %.6f\n", zx, zy, zz, -$4
+        }
+    ' > "$MAT_FWD"
+
+    mrtransform "${side}_posterior_shell.mif" -identity "$REF_GRID" -force
+    mrtransform "${side}_posterior_shell.mif" -linear "$MAT_FWD" -inverse - | \
+        mrtransform - -template "$REF_GRID" -interp nearest "${side}_posterior_shell_trans.mif"
+    mrmath "${side}_posterior_shell_trans.mif" mean "${side}_mean.mif" -axis 1
+
+    # Smooth the flattened map with a neighbourhood mean.
+    FILTER_DIR="${side}_tmp_filt"
+    mkdir -p "$FILTER_DIR"
+    WINDOW_SHIFT=$(awk -v window="$WINDOW_VOX" 'BEGIN{printf "%.f", (window - 1 ) / 2  }')
+    for i in $(seq "-$WINDOW_SHIFT" "$WINDOW_SHIFT"); do
+        for j in $(seq "-$WINDOW_SHIFT" "$WINDOW_SHIFT"); do
+            printf '1.000000    0.000000    0.000000    %s\n0.000000    1.000000    0.000000    0.000000\n0.000000    0.000000    1.000000    %s\n' \
+                "$i" "$j" > "$FILTER_DIR/shift_transform.txt"
+            mrtransform "${side}_mean.mif" -linear "$FILTER_DIR/shift_transform.txt" - | \
+                mrtransform "${side}_mean.mif" -template - "$FILTER_DIR/s_${i}_${j}.mif"
+        done
+    done
+    mrcat "$FILTER_DIR"/s_*.mif "${FILTER_DIR}/stack.mif" -axis 1 -quiet
+    mrmath "${FILTER_DIR}/stack.mif" mean "${side}_mean_filtered.mif" -axis 1
+    rm -rf -- "$FILTER_DIR"
+
+    # Erode the padded map while preserving its original dimensions.
+    PAD_IMAGE="pad_${side}.mif"
+    ERODE_IMAGE="erode_${side}.mif"
+    EMPTY_IMAGE="empty_${side}.mif"
+    COL_IMAGE="col_${side}.mif"
+    mrgrid "${side}_mean_filtered.mif" pad -uniform "$ERODE_VOX" "$PAD_IMAGE" -force
+    mredit "$PAD_IMAGE" \
+        -plane 1 "$(seq -s ',' 0 "$((ERODE_VOX - 1))")" 1 \
+        -plane 1 "$(seq -s ',' "$((ERODE_VOX + 1))" "$((2 * ERODE_VOX))")" 1 - | \
+        maskfilter - erode -npass "$ERODE_VOX" - | \
+        mrgrid - crop -uniform "$ERODE_VOX" - | \
+        mrcalc - 1 "${side}_mean_filtered.mif" -replace "$ERODE_IMAGE" -force
+
+    # Locate the minimum non-zero point within the shell's occupied column.
+    read px py pz <<< "$(mrthreshold "$ERODE_IMAGE" -bottom 1 -ignorezero - | \
+        mrcalc "$ERODE_IMAGE" - -and - | maskdump -)"
+    DIM_Y=$(mrinfo "${side}_posterior_shell_trans.mif" -size | awk '{print $2}')
+    mrcalc "${side}_posterior_shell_trans.mif" 0 -multiply "$EMPTY_IMAGE" -force
+    mredit "$EMPTY_IMAGE" \
+        $(for i in $(seq 1 "$DIM_Y"); do echo "-voxel $px,$i,$pz 1 "; done) \
+        "$COL_IMAGE" -force
+    read px py pz <<< "$(mrcalc "${side}_posterior_shell_trans.mif" "$COL_IMAGE" -and - | \
+        maskdump - | tail -n 1)"
+
+    # Map the seed back through the inverse rotation and source-image transform.
+    MAT_INV="${side}_inv.txt"
+    TMP_MAT="tmp_${side}_mat.txt"
+    ORIG_TRANSFORM="orig_${side}_transform.txt"
+    ORIG_MAT="orig_${side}_mat.txt"
+    transformcalc "$MAT_FWD" invert "$TMP_MAT" -force
+    tail -n 4 "$TMP_MAT" > "$MAT_INV"
+    mrinfo "${side}_posterior_shell.mif" -transform > "$TMP_MAT"
+    transformcalc "$TMP_MAT" invert "$ORIG_TRANSFORM" -force
+    tail -n 4 "$ORIG_TRANSFORM" > "$ORIG_MAT"
+    rm -- "$TMP_MAT" "$ORIG_TRANSFORM"
+
+    echo "$px $py $pz" | awk -v mat_inv="$MAT_INV" -v mat_vox="$ORIG_MAT" '
+        function read_matrix(file, m,   row, line, a, n) {
+            row=0
+            while ((getline line < file) > 0) {
+                n = split(line, a)
+                if (n >= 4) {
+                    row++
+                    m[row,1]=a[1]; m[row,2]=a[2]; m[row,3]=a[3]; m[row,4]=a[4]
+                }
+            }
+            close(file)
+        }
+
+        function apply(m, x, y, z,   nx, ny, nz) {
+            nx = m[1,1]*x + m[1,2]*y + m[1,3]*z + m[1,4]
+            ny = m[2,1]*x + m[2,2]*y + m[2,3]*z + m[2,4]
+            nz = m[3,1]*x + m[3,2]*y + m[3,3]*z + m[3,4]
+            return nx " " ny " " nz
+        }
+
+        BEGIN {
+            read_matrix(mat_inv, M1)
+            read_matrix(mat_vox, M2)
+        }
+
+        {
+            res1 = apply(M1, $1, $2, $3)
+            split(res1, p1, " ")
+            res2 = apply(M2, p1[1], p1[2], p1[3])
+            split(res2, p2, " ")
+            printf "%.0f %.0f %.0f\n", p2[1], p2[2], p2[3]
+        }
+    ' > "${side}_optic_seed_voxel.txt"
+
+    rm -- "$MAT_FWD" "$MAT_INV" "$ORIG_MAT" "$REF_GRID"
+    [[ -s "${side}_optic_seed_voxel.txt" ]] \
+        || fail "Missing optic nerve seed coordinate for $side"
+    read sx sy sz < "${side}_optic_seed_voxel.txt"
+
+    # Rasterize spheres around the seed and intersect them with the shell.
+    sphere_edit_args=()
+    for radius in $(seq "$ROI_RADIUS_VOX"); do
+        sphere_edit_args+=(-sphere "$sx,$sy,$sz" "$radius" 1)
+    done
+    mrcalc outer_shell.mif 1 0 -replace - | \
+        mredit "${sphere_edit_args[@]}" - "${side}_sphere_mask.mif"
+    mrcalc outer_shell.mif "${side}_sphere_mask.mif" -and "${side}_optic_nerve_ROI.mif"
+
+    roi_voxels=$(mrstats "${side}_optic_nerve_ROI.mif" -ignorezero -output count | tr -d '[:space:]')
+    [[ "$roi_voxels" =~ ^[0-9]+$ ]] && ((roi_voxels > 0)) \
+        || fail "No voxels in ${side}_optic_nerve_ROI.mif"
+
+    log "${side}: optic-nerve ROI created with ${roi_voxels} voxels"
+    exit 0
+fi
+
 : "${ON_SUBJECT_DIR:?Run this stage via optic_nerve_pipeline.sh}"
 : "${ON_SUBJECT_ID:?Run this stage via optic_nerve_pipeline.sh}"
 : "${ON_AEYE_INPUT_DIR:?Run this stage via optic_nerve_pipeline.sh}"
@@ -194,233 +417,23 @@ mrcalc warp-0.mif "${cx}" -sub 2 -pow \
 
 read LRx LRy LRz  <<< $(awk -v lx="$lx" -v ly="$ly" -v lz="$lz" \
                 -v rx="$rx" -v ry="$ry" -v rz="$rz" \
-                'BEGIN { printf ".6f %.6f %.6f", rx-lx, ry-ly, rz-lz } ')
+                'BEGIN { printf "%.6f %.6f %.6f", rx-lx, ry-ly, rz-lz } ')
 
+export T1_IMAGE WORK_T1 MM_TO_VOX ROI_RADIUS_VOX WINDOW_VOX ERODE_VOX
+export cx cy cz cx_vox cy_vox cz_vox LRx LRz
+
+successful_roi_sides=()
 for side in left right; do
-    shell="${side}_shell.mif"
-
-    # Eyeball centroid from eye liquid
-    read ex ey ez <<< $(mrcentroid "${shell}")
-    read ex_vox ey_vox ez_vox <<< $(mrcentroid "${shell}" -voxelspace)
-
-    # Estimate the eye radius robustly as the median shell-to-centroid distance.
-    maskdump "${shell}" | awk -v ex="$ex_vox" -v ey="$ey_vox" -v ez="$ez_vox" '
-    {
-        dx=$1-ex; dy=$2-ey; dz=$3-ez
-        print sqrt(dx*dx + dy*dy + dz*dz)
-    }' | sort -n > "${side}_radii.txt"
-
-    R=$(awk '{ val[NR] = $1 } END { print val[int((NR+1)/2)] }' "${side}_radii.txt")
-
-    # Measure chiasm-to-eye-centroid distance in voxel coordinates.
-    dCE=$(awk -v cx="$cx_vox" -v cy="$cy_vox" -v cz="$cz_vox" \
-               -v ex="$ex_vox" -v ey="$ey_vox" -v ez="$ez_vox" \
-               'BEGIN { print sqrt((cx-ex)^2+(cy-ey)^2+(cz-ez)^2) }')
-
-    threshold=$(awk -v d="$dCE" -v r="$R" -v scale="$MM_TO_VOX" 'BEGIN { print (d - 0.5*r) / scale }')
-
-    log "${side}: R=${R}, dCE=${dCE}, threshold=${threshold}"
-
-    # Keep shell voxels no farther posteriorly than the computed threshold.
-    mrtransform "${T1_IMAGE}" -template "${WORK_T1}" - | \
-    mrcalc \
-        "${shell}" dist_chiasm.mif ${threshold} -le -and 1 -eq - 0 -if \
-        "${side}_posterior_shell.mif"
-
-
-# Rotate each posterior shell into a local eye-centred frame, flatten it, and
-# locate the minimum-intensity point used as the optic-nerve seed.
-    log "Starting Rotation/Flattening logic..."
-
-    shell="${side}_posterior_shell.mif"
-
-    MAT_FWD="${side}_fwd.txt"
-    REF_GRID="ref_grid_shell_space.mif"
-
-mrinfo "${side}_posterior_shell.mif" -transform | \
-awk -v cx="$cx" -v cy="$cy" -v cz="$cz" \
-    -v ex="$ex" -v ey="$ey" -v ez="$ez" \
-    -v lrx="$LRx" -v lrz="$LRz" '
-    function magnitude(value) {
-        return value < 0 ? -value : value
-    }
-
-    function fallback_x(projection) {
-        # Choose the coordinate axis least aligned with Y, then project it
-        # perpendicular to Y so the frame remains defined in degenerate cases.
-        if (magnitude(yx) <= magnitude(yy) && magnitude(yx) <= magnitude(yz)) {
-            xx = 1; xy = 0; xz = 0
-        } else if (magnitude(yy) <= magnitude(yz)) {
-            xx = 0; xy = 1; xz = 0
-        } else {
-            xx = 0; xy = 0; xz = 1
-        }
-        projection = xx*yx + xy*yy + xz*yz
-        xx -= projection*yx
-        xy -= projection*yy
-        xz -= projection*yz
-    }
-
-    BEGIN {
-        # Point the local Y axis from the chiasm toward this eye.
-        dx = ex - cx; dy = ey - cy; dz = ez - cz
-        len = sqrt(dx*dx + dy*dy + dz*dz)
-        if (len == 0) { print "Error: Zero length vector" > "/dev/stderr"; exit 1 }
-
-        # Normalize the chiasm-to-eye vector as the local Y axis.
-        yx = dx/len; yy = dy/len; yz = dz/len
-
-        # Construct a perpendicular local X axis aligned to left/right.
-        # Fall back to a stable coordinate axis if that reference is degenerate.
-        xz = lrz
-        if (magnitude(yy) > 1e-12) {
-            xy = -(lrx*yx + lrz*yz) / yy
-            xx = lrx
-        } else if (magnitude(yx) > 1e-12) {
-            xy = 1
-            xx = -(xy*yy + lrz*yz) / yx
-        } else {
-            fallback_x()
-        }
-        xlen = sqrt(xx*xx + xy*xy + xz*xz)
-        if (xlen <= 1e-12) {
-            fallback_x()
-            xlen = sqrt(xx*xx + xy*xy + xz*xz)
-        }
-        xx/=xlen; xy/=xlen; xz/=xlen
-        if (xx < 0) { xx = -xx; xy = -xy; xz = -xz }
-
-        # Complete the right-handed basis with the cross product.
-        zx = xy*yz - xz*yy
-        zy = xz*yx - xx*yz
-        zz = xx*yy - xy*yx
-    }
-
-    # Use the new basis vectors as rows and retain the source-grid translation.
-    {
-        if (NR==1) printf "%.6f %.6f %.6f %.6f\n", xx, xy, xz, -$4
-        if (NR==2) printf "%.6f %.6f %.6f %.6f\n", yx, yy, yz, -$4
-        if (NR==3) printf "%.6f %.6f %.6f %.6f\n", zx, zy, zz, -$4
-    }
-' > "$MAT_FWD"
-
-    mrtransform "${side}_posterior_shell.mif" -identity "${REF_GRID}" -force
-
-    mrtransform "${side}_posterior_shell.mif" -linear "$MAT_FWD" -inverse - | \
-    mrtransform - -template "${REF_GRID}" -interp nearest "${side}_posterior_shell_trans.mif"
-
-    # Average along the flattened depth axis to obtain one value per surface
-    # location, then smooth that map with a neighbourhood mean.
-    mrmath "${side}_posterior_shell_trans.mif" mean "${side}_mean.mif" -axis 1
-
-    # Shift the flattened map over a square window and average the shifted
-    # images to suppress local noise before finding the minimum.
-    mkdir -p tmp_filt
-
-    WINDOW_SHIFT=$(awk -v window="$WINDOW_VOX" 'BEGIN{printf "%.f", (window - 1 ) / 2  }')
-
-    for i in $(seq "-$WINDOW_SHIFT" $WINDOW_SHIFT); do
-        for j in $(seq "-$WINDOW_SHIFT" $WINDOW_SHIFT); do
-            echo -e "1.000000    0.000000    0.000000    ${i}\n
-                    0.000000    1.000000    0.000000    0.000000\n
-                    0.000000    0.000000    1.000000    ${j}" > tmp_filt/shift_transform.txt
-            mrtransform "${side}_mean.mif" -linear tmp_filt/shift_transform.txt - | \
-            mrtransform "${side}_mean.mif" -template - "tmp_filt/s_${i}_${j}.mif"
-        done
-    done
-    mrcat tmp_filt/s_*.mif tmp_filt/stack.mif -axis 1 -quiet
-    mrmath tmp_filt/stack.mif mean "${side}_mean_filtered.mif" -axis 1
-    rm -rf tmp_filt
-
-    # Erode the padded map while preserving its original dimensions.
-    mrgrid "${side}_mean_filtered.mif" pad -uniform "${ERODE_VOX}" pad.mif -force
-    mredit pad.mif -plane 1 $(seq -s ',' 0 $((ERODE_VOX - 1))) 1 -plane 1 $(seq -s ',' $((ERODE_VOX + 1)) $((2 * ERODE_VOX))) 1 - | \
-    maskfilter - erode -npass "${ERODE_VOX}" - | \
-    mrgrid - crop -uniform "${ERODE_VOX}" - | \
-    mrcalc - 1 "${side}_mean_filtered.mif" -replace erode.mif -force
-
-    # Locate the minimum non-zero point, then constrain it to the shell's
-    # occupied column to avoid selecting an empty depth.
-    read px py pz <<< $(mrthreshold erode.mif -bottom 1 -ignorezero - | mrcalc erode.mif - -and - | maskdump -)
-
-    DIM_Y=$(mrinfo "${side}_posterior_shell_trans.mif" -size | awk '{print $2}')
-
-    mrcalc "${side}_posterior_shell_trans.mif" 0 -multiply empty.mif -force
-    mredit empty.mif $(for i in $(seq 1 $DIM_Y); do echo "-voxel $px,$i,$pz 1 "; done) col.mif -force
-    read px py pz <<< $(mrcalc "${side}_posterior_shell_trans.mif" col.mif -and - | maskdump - | tail -n 1)
-
-
-    # Convert the selected local-frame voxel back through the inverse rotation
-    # and the original image transform into the working T1 voxel coordinates.
-    MAT_INV="${side}_inv.txt"
-    transformcalc $MAT_FWD invert tmp_mat.txt -force
-    tail -n 4 tmp_mat.txt > "$MAT_INV"
-    mrinfo "${side}_posterior_shell.mif" -transform > tmp_mat.txt
-    transformcalc tmp_mat.txt invert orig_transform.txt -force
-    tail -n 4 orig_transform.txt > orig_mat.txt
-    rm tmp_mat.txt orig_transform.txt
-
-    echo "$px $py $pz" | awk -v mat_inv="$MAT_INV" -v mat_vox="orig_mat.txt" '
-        # Read the 3x4 affine rows from a transform file.
-        function read_matrix(file, m,   row, line, a, n) {
-            row=0
-            while ((getline line < file) > 0) {
-                n = split(line, a)
-                if (n >= 4) {
-                    row++
-                    m[row,1]=a[1]; m[row,2]=a[2]; m[row,3]=a[3]; m[row,4]=a[4]
-                }
-            }
-            close(file)
-        }
-
-        # Apply an affine transform to one voxel coordinate.
-        function apply(m, x, y, z,   nx, ny, nz) {
-            nx = m[1,1]*x + m[1,2]*y + m[1,3]*z + m[1,4]
-            ny = m[2,1]*x + m[2,2]*y + m[2,3]*z + m[2,4]
-            nz = m[3,1]*x + m[3,2]*y + m[3,3]*z + m[3,4]
-            return nx " " ny " " nz
-        }
-
-        BEGIN {
-            read_matrix(mat_inv, M1)
-            read_matrix(mat_vox, M2)
-        }
-
-        {
-            # Map the seed from the rotated grid back into the original image
-            # grid, then round to the nearest voxel.
-            res1 = apply(M1, $1, $2, $3)
-            split(res1, p1, " ")
-            res2 = apply(M2, p1[1], p1[2], p1[3])
-            split(res2, p2, " ")
-            printf "%.0f %.0f %.0f\n", p2[1], p2[2], p2[3]
-        }
-    ' > "${side}_optic_seed_voxel.txt"
-
-    # Remove per-side transforms and reference grid after the seed coordinate
-    # has been written.
-    rm "${side}_fwd.txt" "${side}_inv.txt" "${REF_GRID}"
-
-    [[ -f "${side}_optic_seed_voxel.txt" ]] \
-      || die "Missing optic nerve seed file: ${side}_optic_seed_voxel.txt"
-
-# Rasterize concentric spheres around the seed and intersect them with the
-# candidate shell to form the final side-specific optic-nerve ROI.
-
-    read sx sy sz < "${side}_optic_seed_voxel.txt"
-
-    sphere_edit_args=()
-    for radius in $(seq "${ROI_RADIUS_VOX}"); do
-        sphere_edit_args+=(-sphere "$sx,$sy,$sz" "$radius" 1)
-    done
-    mrcalc outer_shell.mif 1 0 -replace - | \
-        mredit "${sphere_edit_args[@]}" - "${side}_sphere_mask.mif"
-
-    mrcalc outer_shell.mif "${side}_sphere_mask.mif" -and "${side}_optic_nerve_ROI.mif"
+    if bash "$SCRIPT_DIR/optic_nerve_segmentation.sh" --segment-side "$side"; then
+        successful_roi_sides+=("$side")
+    else
+        printf 'Skipping %s-side ROI generation; the other side will still be processed.\n' "$side" >&2
+    fi
 done
+((${#successful_roi_sides[@]} > 0)) \
+    || die "Neither optic nerve produced a usable ROI"
 
-log "Optic-nerve ROIs created; continuing with exclusion masks"
+log "Created ROIs for ${successful_roi_sides[*]}; continuing with shared exclusion masks"
 
 # Build a shared exclusion mask for the posterior half and cortical regions,
 # and create the two masked T1 images consumed by the external Aeye model.
@@ -524,16 +537,33 @@ mrcalc seg.mif "${LABEL_RIGHT_CORTEX}" -eq \
     seg.mif "${LABEL_LEFT_CORTEX}" -eq -or 1 0 -if cortex_mask.mif -datatype bit
 maskfilter cortex_mask.mif erode -npass "${ERODE_CORTEX_VOX}" - | mrcalc - half_exclusion_mask.mif -or exclusion_mask.mif -datatype bit
 
-# Create the left-half Aeye crop; the complementary image retains the right
-# half by applying the same mask with the opposite replacement value.
+# Create the left-half crop and its complement, then write Aeye inputs only for
+# sides whose optic-nerve ROI was successfully generated.
 mredit -plane 0 $(seq -s, 0 $cx_exclude) 1 empty_exclude.mif left_half_trans.mif
 mrtransform left_half_trans.mif -linear "$MAT_FWD_EXCLUDE" - | \
 mrtransform - -template filled_chiasm_mask.mif -interp nearest left_half.mif -datatype bit
 
-mrcalc left_half.mif 1 "$WORK_T1" -replace \
-    "$AEYE_INPUT_DIR/left_${SUBJECT_ID}_0000.nii.gz"
-mrcalc left_half.mif 0 "$WORK_T1" -replace \
-    "$AEYE_INPUT_DIR/right_${SUBJECT_ID}_0000.nii.gz"
+created_aeye_sides=()
+for side in "${successful_roi_sides[@]}"; do
+    if [[ "$side" == left ]]; then
+        if mrcalc left_half.mif 1 "$WORK_T1" -replace \
+            "$AEYE_INPUT_DIR/left_${SUBJECT_ID}_0000.nii.gz"; then
+            created_aeye_sides+=(left)
+        else
+            rm -f -- "$AEYE_INPUT_DIR/left_${SUBJECT_ID}_0000.nii.gz"
+            printf 'Error: Could not create left Aeye input; right-side processing can continue\n' >&2
+        fi
+    else
+        if mrcalc left_half.mif 0 "$WORK_T1" -replace \
+            "$AEYE_INPUT_DIR/right_${SUBJECT_ID}_0000.nii.gz"; then
+            created_aeye_sides+=(right)
+        else
+            rm -f -- "$AEYE_INPUT_DIR/right_${SUBJECT_ID}_0000.nii.gz"
+            printf 'Error: Could not create right Aeye input; left-side processing can continue\n' >&2
+        fi
+    fi
+done
+((${#created_aeye_sides[@]} > 0)) \
+    || die "No Aeye input image could be created"
 
-
-log "Created exclusion mask (back half of brain + cortex)"
+log "Created shared exclusion mask and Aeye inputs for ${created_aeye_sides[*]}"

@@ -24,14 +24,16 @@ The pipeline was created for a project to investigate fractional anisotropy (FA)
 
 ## Workflow
 
-1. **FOD preparation** estimates tissue response functions and FODs and
-   generates a diffusion tensor.
+1. **FOD preparation** estimates tissue response functions and unnormalized
+   FODs and generates a diffusion tensor.
 2. **Segmentation** creates optic-nerve ROIs and input images for Aeye. It
    runs FreeSurfer SAMSEG if its segmentation is not already available.
 3. **Aeye** produces segmentation predictions used to create tracking
    exclusion masks.
 4. **Tracking** generates left/right tractograms and streamline masks.
-5. **Metrics** calculates FA, RD, and AFD and writes a per-subject CSV.
+5. **Metrics** combines the DWI-derived brain mask with successful optic-nerve
+   masks regridded to the DWI mask grid, normalizes the FODs over that union,
+   then calculates FA, RD, and AFD and writes a per-subject CSV.
 
 `--all` runs these steps for a cohort, including Aeye inference. In single
 subject mode, run the stages in order and perform Aeye inference between
@@ -39,7 +41,8 @@ segmentation and tracking.
 
 ## Requirements
 
-- Bash and [MRtrix3](https://www.mrtrix.org/), available in the active shell.
+- Bash 4 or newer and [MRtrix3](https://www.mrtrix.org/), available in the
+  active shell.
 - FreeSurfer 7.2 or newer with SAMSEG and a configured license, unless the
   subject's SAMSEG segmentation already exists.
 - For `--all`: Docker, an NVIDIA driver and NVIDIA Container Toolkit, and the
@@ -94,6 +97,10 @@ b-value shells, including b=0, for three-tissue MSMT-CSD. The FOD stage checks
 this requirement. The pipeline does not perform denoising, motion or
 distortion correction, bias-field correction, or coregistration.
 
+The bilateral eye-shell/chiasm geometry used by segmentation is a shared
+prerequisite. Once that succeeds, side-specific ROI creation, Aeye inputs and
+predictions, tracking, and metrics are handled independently.
+
 The input data and generated images should not be committed to this code
 repository; `data/` and common neuroimaging file formats are git-ignored.
 
@@ -110,8 +117,10 @@ bash optic_nerve_pipeline.sh \
 
 Subjects are processed sequentially. Missing inputs or subject-level stage
 failures are reported and that subject is skipped while the cohort continues;
-the command exits nonzero if any subjects were skipped. A failure of the
-combined Aeye inference stops the remaining cohort workflow.
+when only one side succeeds, metrics are still calculated for that side and
+the total mask uses the available side(s). The failed side's CSV metrics are
+`NA`, and the cohort command reports the partial result and exits nonzero. A
+failure of the combined Aeye inference stops the remaining cohort workflow.
 
 The default Aeye image is
 [`jaimebarran/fw_gear_aeye:0.0.1`](https://hub.docker.com/r/jaimebarran/fw_gear_aeye).
@@ -188,24 +197,34 @@ Run `bash optic_nerve_pipeline.sh --help` for usage. Main options:
 `--max-streamlines` and `--max-seeds` apply independently. The seed cap is not
 a time limit. If reached before the accepted-streamline target, a direction
 may produce fewer streamlines than requested. Tracking stops with an error if
-a direction has no accepted streamlines or the mean forward/reverse density
-map has no voxels at or above the integer ceiling of 1% of the requested
-streamline target. In cohort mode, that subject is skipped and reported.
+a direction has no accepted streamlines or a side's mean forward/reverse
+density mask is empty. A failed side does not prevent the other side from
+tracking or contributing metrics; the tracking stage errors only if neither
+side is usable. In cohort mode, the affected side is reported and the subject
+proceeds when the other side is usable. In single-subject mode, the successful
+side's results remain available for the metrics stage.
 
 ## Outputs and reruns
 
-- FOD products and tensor: `dMRI/`.
+- Unnormalized FOD products, the DWI-derived brain mask, and tensor: `dMRI/`.
+- Normalized tissue FODs and the normalization mask (brain mask plus available
+  optic-nerve masks): `dMRI/`.
 - Segmentation, tractograms, streamline masks, and metrics: `dMRI/Optic_Nerve/`.
 - Aeye input/output directories: per subject for individual runs; shared at the
   subject root for `--all`.
 
-Metrics include FA, RD, and AFD maps for the right, left, and combined masks,
-plus `optic_tensor.csv` with mean non-zero metric values. See the stage scripts
-for generated filenames.
+Metrics include FA, RD, and AFD maps for each available side and their union,
+plus `optic_tensor.csv` with mean non-zero metric values. If a side fails,
+its CSV values are `NA`; total metrics use the available side(s). See the
+stage scripts for generated filenames.
 
-MRtrix3 may refuse to overwrite existing files. Move existing outputs out of
-the way before rerunning a stage. Cohort reruns also require clean Aeye
-directories; move previous Aeye inputs and predictions before starting.
+Move existing outputs out of the way before rerunning a stage, including
+normalization products created by metrics and per-side tracking outputs.
+Tracking stops if it finds old or partial track files rather than mixing them
+with a new side's results. For single-subject segmentation reruns, move the
+subject's previous Aeye inputs, predictions, and exclusion masks first.
+Cohort reruns require a clean Aeye input directory; stale Aeye predictions or
+exclusion masks are reported and that side is skipped.
 
 ## License and external software
 

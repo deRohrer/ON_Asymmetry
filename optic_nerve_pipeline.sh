@@ -49,8 +49,10 @@ The streamline target and seed-attempt cap are independent. If a positive
 fewer streamlines may be generated. All-subject mode requires Docker with
 NVIDIA GPU support. The coregistered DWI and its T1 reference must be prepared
 before the workflow starts. Subjects that fail preflight or a subject-level
-stage are skipped while other subjects continue; partial success exits nonzero.
-A failure of the combined Aeye inference stops the cohort workflow.
+stage are skipped while other subjects continue. If one side fails after
+segmentation, the other side can still produce metrics; issues are reported and
+the cohort exits nonzero. A failure of the combined Aeye inference stops the
+cohort workflow.
 EOF
 }
 
@@ -144,12 +146,12 @@ if [[ "$RUN_ALL" == true ]]; then
         local phase="$2"
         local reason="$3"
         failure_details+=("$subject_id [$phase]: $reason")
-        printf 'Skipping %s during %s: %s\n' "$subject_id" "$phase" "$reason" >&2
+        printf 'Issue for %s during %s: %s\n' "$subject_id" "$phase" "$reason" >&2
     }
 
     report_subject_failures() {
         if ((${#failure_details[@]} > 0)); then
-            printf '\nFailed or skipped subjects (%s):\n' "${#failure_details[@]}" >&2
+            printf '\nRecorded subject issues (%s):\n' "${#failure_details[@]}" >&2
             printf '  - %s\n' "${failure_details[@]}" >&2
         fi
     }
@@ -160,6 +162,7 @@ if [[ "$RUN_ALL" == true ]]; then
         || fail "Aeye input directory already contains NIfTI images; move old inputs aside before starting a new cohort run"
     subject_dirs=()
     subject_ids=()
+    declare -A stale_aeye_sides=()
     for candidate in "$SUBJECT_ROOT"/*/; do
         [[ -d "${candidate}dMRI" ]] || continue
         subject_dir="${candidate%/}"
@@ -178,22 +181,18 @@ if [[ "$RUN_ALL" == true ]]; then
             continue
         fi
 
-        existing_output=''
         for side in left right; do
             for existing in \
-                "$AEYE_INPUT_DIR/${side}_${subject_id}_0000.nii.gz" \
                 "$AEYE_OUTPUT_DIR/${side}_${subject_id}.nii.gz" \
                 "$AEYE_OUTPUT_DIR/${side}_${subject_id}_excl.mif"; do
                 if [[ -e "$existing" ]]; then
-                    existing_output="$existing"
-                    break 2
+                    stale_aeye_sides["$subject_id:$side"]=true
+                    record_subject_failure "$subject_id" preflight \
+                        "$side Aeye output could be stale: $existing; this side will be skipped"
+                    break
                 fi
             done
         done
-        if [[ -n "$existing_output" ]]; then
-            record_subject_failure "$subject_id" preflight "existing Aeye output could be stale: $existing_output"
-            continue
-        fi
 
         subject_dirs+=("$subject_dir")
         subject_ids+=("$subject_id")
@@ -216,13 +215,25 @@ if [[ "$RUN_ALL" == true ]]; then
         local stage="$1"
         local index
         local subject_id
+        local side
+        local -a skip_tracking_sides=()
         local -a next_subject_dirs=()
         local -a next_subject_ids=()
         shift
         for index in "${!subject_dirs[@]}"; do
             subject_id="${subject_ids[$index]}"
             printf '\n=== %s: %s ===\n' "$stage" "$subject_id"
-            if ! bash "$SCRIPT_DIR/optic_nerve_pipeline.sh" \
+            skip_tracking_sides=()
+            if [[ "$stage" == tracking ]]; then
+                for side in right left; do
+                    if [[ "${stale_aeye_sides[$subject_id:$side]:-false}" == true ]]; then
+                        skip_tracking_sides+=("$side")
+                    fi
+                done
+            fi
+            if ! ON_COHORT_MANAGED=true \
+                ON_SKIP_TRACK_SIDES="${skip_tracking_sides[*]}" \
+                bash "$SCRIPT_DIR/optic_nerve_pipeline.sh" \
                 --subject-dir "${subject_dirs[$index]}" \
                 --subject-id "$subject_id" \
                 --stage "$stage" \
@@ -239,6 +250,16 @@ if [[ "$RUN_ALL" == true ]]; then
                 fi
                 continue
             fi
+            if [[ "$stage" == tracking ]]; then
+                for side in right left; do
+                    [[ "${stale_aeye_sides[$subject_id:$side]:-false}" != true ]] || continue
+                    side_mask="${subject_dirs[$index]}/dMRI/Optic_Nerve/mean_filter_${side}_optic_tracks_${MAX_STREAMLINES}.mif"
+                    if [[ ! -f "$side_mask" ]]; then
+                        record_subject_failure "$subject_id" tracking \
+                            "$side optic nerve did not produce a usable mask; metrics will use the other available side"
+                    fi
+                done
+            fi
             next_subject_dirs+=("${subject_dirs[$index]}")
             next_subject_ids+=("$subject_id")
         done
@@ -252,29 +273,40 @@ if [[ "$RUN_ALL" == true ]]; then
         run_cohort_stage segmentation
     fi
 
-    # Segmentation should create exactly two input cases per eligible subject.
-    # Drop individual cases that did not produce both images before inference.
+    # Keep each side whose ROI and Aeye input were both created. A side that
+    # fails segmentation must not prevent inference for its working counterpart.
     segmented_dirs=()
     segmented_ids=()
+    expected_aeye_input_count=0
     for index in "${!subject_dirs[@]}"; do
         subject_id="${subject_ids[$index]}"
-        missing_input=''
+        subject_has_case=false
         for side in left right; do
             input_file="$AEYE_INPUT_DIR/${side}_${subject_id}_0000.nii.gz"
-            if [[ ! -f "$input_file" ]]; then
-                missing_input="$input_file"
-                break
+            roi_file="${subject_dirs[$index]}/dMRI/Optic_Nerve/${side}_optic_nerve_ROI.mif"
+            if [[ "${stale_aeye_sides[$subject_id:$side]:-false}" == true ]]; then
+                rm -f -- "$input_file"
+                continue
+            fi
+            if [[ -f "$input_file" && -f "$roi_file" ]]; then
+                subject_has_case=true
+                ((expected_aeye_input_count += 1))
+            else
+                if [[ ! -f "$roi_file" ]]; then
+                    record_subject_failure "$subject_id" segmentation "$side optic nerve ROI was not created"
+                fi
+                if [[ ! -f "$input_file" ]]; then
+                    record_subject_failure "$subject_id" segmentation "$side Aeye input image was not created"
+                fi
+                rm -f -- "$input_file"
             fi
         done
-        if [[ -n "$missing_input" ]]; then
-            record_subject_failure "$subject_id" segmentation "missing Aeye input image: $missing_input"
-            rm -f -- \
-                "$AEYE_INPUT_DIR/left_${subject_id}_0000.nii.gz" \
-                "$AEYE_INPUT_DIR/right_${subject_id}_0000.nii.gz"
-            continue
+        if [[ "$subject_has_case" != true ]]; then
+            record_subject_failure "$subject_id" segmentation "neither optic nerve produced a usable Aeye case"
+        else
+            segmented_dirs+=("${subject_dirs[$index]}")
+            segmented_ids+=("$subject_id")
         fi
-        segmented_dirs+=("${subject_dirs[$index]}")
-        segmented_ids+=("$subject_id")
     done
     subject_dirs=("${segmented_dirs[@]}")
     subject_ids=("${segmented_ids[@]}")
@@ -283,7 +315,6 @@ if [[ "$RUN_ALL" == true ]]; then
         shopt -s nullglob
         aeye_inputs=("$AEYE_INPUT_DIR"/*.nii.gz)
         shopt -u nullglob
-        expected_aeye_input_count=$((${#subject_dirs[@]} * 2))
         ((${#aeye_inputs[@]} == expected_aeye_input_count)) \
             || fail "Expected $expected_aeye_input_count Aeye input images for eligible subjects, found ${#aeye_inputs[@]}; check for unexpected files"
 
@@ -310,32 +341,32 @@ if [[ "$RUN_ALL" == true ]]; then
         tracking_ids=()
         for index in "${!subject_dirs[@]}"; do
             subject_id="${subject_ids[$index]}"
-            subject_failed=false
+            subject_has_tracking_input=false
             for side in left right; do
+                input_file="$AEYE_INPUT_DIR/${side}_${subject_id}_0000.nii.gz"
+                [[ -f "$input_file" ]] || continue
                 prediction="$AEYE_OUTPUT_DIR/${side}_${subject_id}.nii.gz"
                 exclusion_mask="$AEYE_OUTPUT_DIR/${side}_${subject_id}_excl.mif"
                 if [[ ! -f "$prediction" ]]; then
-                    record_subject_failure "$subject_id" Aeye "missing prediction: $prediction"
-                    subject_failed=true
-                    break
+                    record_subject_failure "$subject_id" Aeye "$side prediction missing: $prediction"
+                    continue
                 fi
                 # Keep all non-background, non-eye-label voxels as the
                 # exclusion region used by the original workflow.
                 if ! mrcalc "$prediction" 0 -neq "$prediction" 3 -neq -and \
                     "$exclusion_mask" -datatype bit; then
-                    record_subject_failure "$subject_id" Aeye "failed to create exclusion mask: $exclusion_mask"
-                    subject_failed=true
-                    break
+                    record_subject_failure "$subject_id" Aeye "failed to create $side exclusion mask: $exclusion_mask"
+                    rm -f -- "$exclusion_mask"
+                    continue
                 fi
+                subject_has_tracking_input=true
             done
-            if [[ "$subject_failed" == true ]]; then
-                rm -f -- \
-                    "$AEYE_OUTPUT_DIR/left_${subject_id}_excl.mif" \
-                    "$AEYE_OUTPUT_DIR/right_${subject_id}_excl.mif"
-                continue
+            if [[ "$subject_has_tracking_input" != true ]]; then
+                record_subject_failure "$subject_id" Aeye "neither optic nerve has a usable exclusion mask"
+            else
+                tracking_dirs+=("${subject_dirs[$index]}")
+                tracking_ids+=("$subject_id")
             fi
-            tracking_dirs+=("${subject_dirs[$index]}")
-            tracking_ids+=("$subject_id")
         done
         subject_dirs=("${tracking_dirs[@]}")
         subject_ids=("${tracking_ids[@]}")
@@ -349,7 +380,7 @@ if [[ "$RUN_ALL" == true ]]; then
     fi
 
     if ((${#failure_details[@]} > 0)); then
-        printf '\nCohort completed with %s successful and %s failed or skipped subject(s).\n' \
+        printf '\nCohort run reached metrics for %s subject(s) and recorded %s issue(s).\n' \
             "${#subject_dirs[@]}" "${#failure_details[@]}" >&2
         report_subject_failures
         exit 1
@@ -395,6 +426,18 @@ AEYE_OUTPUT_DIR="${AEYE_OUTPUT_DIR:-$SUBJECT_DIR/Aeye_output}"
 mkdir -p -- "$AEYE_INPUT_DIR" "$AEYE_OUTPUT_DIR"
 AEYE_INPUT_DIR="$(cd -- "$AEYE_INPUT_DIR" && pwd)"
 AEYE_OUTPUT_DIR="$(cd -- "$AEYE_OUTPUT_DIR" && pwd)"
+
+if [[ "$STAGE" == segmentation && "${ON_COHORT_MANAGED:-false}" != true ]]; then
+    for side in left right; do
+        for existing in \
+            "$AEYE_INPUT_DIR/${side}_${SUBJECT_ID}_0000.nii.gz" \
+            "$AEYE_OUTPUT_DIR/${side}_${SUBJECT_ID}.nii.gz" \
+            "$AEYE_OUTPUT_DIR/${side}_${SUBJECT_ID}_excl.mif"; do
+            [[ ! -e "$existing" ]] \
+                || fail "Existing Aeye handoff output found: $existing; move old or partial files before rerunning segmentation"
+        done
+    done
+fi
 
 # Stage scripts share a small, explicit environment contract; their paths are
 # resolved from this CLI rather than from the caller's working directory.
