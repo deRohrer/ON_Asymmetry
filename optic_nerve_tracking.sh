@@ -87,17 +87,14 @@ tckgen "$FOD_IMAGE" \
     -exclude "$AEYE_OUTPUT_DIR/right_${SUBJECT_ID}_excl.mif"
 require_nonempty_tractogram "right_optic_tracks_${MAX_STREAMLINES}_reverse.tck"
 
-
 # Convert each tractogram to a voxel map, thresholding voxels visited by at
 # least five streamlines, then average the two directions.
-tckmap right_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" - | \
-    mrcalc - 5 -lt 0 - -if filter_right_optic_tracks_${MAX_STREAMLINES}.mif
-tckmap right_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" - | \
-    mrcalc - 5 -lt 0 - -if filter_right_optic_tracks_${MAX_STREAMLINES}_reverse.mif
+tckmap right_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" right_optic_tracks_${MAX_STREAMLINES}.mif
+tckmap right_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" right_optic_tracks_${MAX_STREAMLINES}_reverse.mif
 
-mrmath filter_right_optic_tracks_${MAX_STREAMLINES}.mif filter_right_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif
+mrmath right_optic_tracks_${MAX_STREAMLINES}.mif right_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean - | \
+    mrcalc - 5 -lt 0 - -if mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif
 require_nonempty_mask "mean_filter_right_optic_tracks_${MAX_STREAMLINES}.mif"
-
 
 # Repeat the same bidirectional tracking procedure for the left optic nerve.
 tckgen "$FOD_IMAGE" \
@@ -126,13 +123,13 @@ tckgen "$FOD_IMAGE" \
 require_nonempty_tractogram "left_optic_tracks_${MAX_STREAMLINES}_reverse.tck"
 
 
-# Apply the same thresholding and averaging to the left-side tractograms.
-tckmap left_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" - | \
-    mrcalc - 5 -lt 0 - -if filter_left_optic_tracks_${MAX_STREAMLINES}.mif
-tckmap left_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" - | \
-    mrcalc - 5 -lt 0 - -if filter_left_optic_tracks_${MAX_STREAMLINES}_reverse.mif
+# Convert each tractogram to a voxel map, thresholding voxels visited by at
+# least five streamlines, then average the two directions.
+tckmap left_optic_tracks_${MAX_STREAMLINES}.tck -template "$T1_IMAGE" left_optic_tracks_${MAX_STREAMLINES}.mif
+tckmap left_optic_tracks_${MAX_STREAMLINES}_reverse.tck -template "$T1_IMAGE" left_optic_tracks_${MAX_STREAMLINES}_reverse.mif
 
-mrmath filter_left_optic_tracks_${MAX_STREAMLINES}.mif filter_left_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif
+mrmath left_optic_tracks_${MAX_STREAMLINES}.mif left_optic_tracks_${MAX_STREAMLINES}_reverse.mif mean - | \
+    mrcalc - 5 -lt 0 - -if mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif
 require_nonempty_mask "mean_filter_left_optic_tracks_${MAX_STREAMLINES}.mif"
 
 
